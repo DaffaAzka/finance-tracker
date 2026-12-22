@@ -1,45 +1,39 @@
-import { CATEGORY_MAP, EXPENSE_CATEGORIES, STORAGE_KEY, createDefaultState } from './constants.js';
+import { CATEGORY_MAP, EXPENSE_CATEGORIES } from './constants.js';
+import { financeApi } from './api.js';
 import {
     formatIDR,
     formatMonthLabel,
     getBudgetStatus,
     getMonthKey,
     getPreviousMonthKey,
-    generateId,
 } from './format.js';
 
-function loadState() {
-    try {
-        const raw = window.localStorage.getItem(STORAGE_KEY);
-        if (!raw) return createDefaultState();
-        const parsed = JSON.parse(raw);
-        if (!parsed || !Array.isArray(parsed.transactions) || !Array.isArray(parsed.budgets)) {
-            return createDefaultState();
-        }
-        return {
-            ...createDefaultState(),
-            ...parsed,
-            chatHistory: Array.isArray(parsed.chatHistory) ? parsed.chatHistory : [],
-        };
-    } catch {
-        return createDefaultState();
-    }
+function getCurrentMonthKey() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    return `${y}-${m}`;
+}
+
+function createEmptyState() {
+    return {
+        version: 2,
+        activeMonth: getCurrentMonthKey(),
+        openingBalance: 0,
+        savingsTarget: 0,
+        categories: [],
+        budgets: [],
+        transactions: [],
+        chatHistory: [],
+        loaded: false,
+    };
 }
 
 export function createStore() {
-    let state = loadState();
+    let state = createEmptyState();
     const listeners = new Set();
 
-    function persist() {
-        try {
-            window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        } catch {
-            // Gracefully ignore storage quota errors
-        }
-    }
-
     function notify(changeType = 'update') {
-        persist();
         listeners.forEach((fn) => fn(state, changeType));
     }
 
@@ -52,46 +46,136 @@ export function createStore() {
         return () => listeners.delete(fn);
     }
 
+    async function resolveCategoryId(slugOrId) {
+        if (!state.categories.length) {
+            await hydrate(state.activeMonth);
+        }
+        const bySlug = state.categories.find((c) => c.slug === slugOrId);
+        if (bySlug) return bySlug.id;
+        const byId = state.categories.find((c) => String(c.id) === String(slugOrId));
+        return byId ? byId.id : null;
+    }
+
+    async function hydrate(month = state.activeMonth) {
+        const [boot, txRes, chatRes] = await Promise.all([
+            financeApi.bootstrap(month),
+            financeApi.listTransactions({ per_page: 100 }),
+            financeApi.getChatHistory(),
+        ]);
+
+        state.activeMonth = boot.month || month;
+        state.openingBalance = Number(boot.user?.opening_balance ?? 0);
+        state.savingsTarget = Number(boot.user?.savings_target ?? 0);
+        state.categories = Array.isArray(boot.categories) ? boot.categories : [];
+
+        const txRows = Array.isArray(txRes.data) ? txRes.data : [];
+        state.transactions = txRows.map((t) => ({
+            id: t.id,
+            name: t.name,
+            amount: Number(t.amount),
+            category: t.category?.slug || 'other_expense',
+            type: t.type,
+            date: t.date,
+            description: t.description || '',
+        }));
+
+        if (state.transactions.length > 0) {
+            const hasActiveMonthTx = state.transactions.some((t) => String(t.date).startsWith(state.activeMonth));
+            if (!hasActiveMonthTx) {
+                state.activeMonth = String(state.transactions[0].date).slice(0, 7);
+            }
+        }
+
+        state.budgets = (Array.isArray(boot.budgets) ? boot.budgets : []).map((b) => ({
+            id: b.id,
+            category: b.category_slug,
+            limit: Number(b.limit_amount),
+            month: b.month,
+        }));
+
+        state.chatHistory = (Array.isArray(chatRes.messages) ? chatRes.messages : []).map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            timestamp: m.created_at,
+        }));
+
+        state.loaded = true;
+        notify('hydrate');
+    }
+
     function setActiveMonth(monthKey) {
         if (state.activeMonth === monthKey) return;
         state.activeMonth = monthKey;
         notify('month');
+        financeApi.bootstrap(monthKey).then((boot) => {
+            state.budgets = (Array.isArray(boot.budgets) ? boot.budgets : []).map((b) => ({
+                id: b.id,
+                category: b.category_slug,
+                limit: Number(b.limit_amount),
+                month: b.month,
+            }));
+            notify('budget');
+        }).catch(() => {});
     }
 
-    function addTransaction(payload) {
-        const tx = {
-            id: generateId('tx'),
+    async function addTransaction(payload) {
+        const categoryId = await resolveCategoryId(payload.category);
+        const created = await financeApi.createTransaction({
             name: payload.name.trim(),
             amount: Math.round(Number(payload.amount)),
-            category: payload.category,
+            category_id: categoryId,
             type: payload.type,
             date: payload.date,
             description: (payload.description || '').trim(),
+        });
+
+        const tx = {
+            id: created.id,
+            name: created.name,
+            amount: Number(created.amount),
+            category: created.category?.slug || payload.category,
+            type: created.type,
+            date: created.date,
+            description: created.description || '',
         };
-        state.transactions.push(tx);
+        state.transactions.unshift(tx);
         notify('tx');
         return tx;
     }
 
-    function updateTransaction(id, payload) {
-        const idx = state.transactions.findIndex((t) => t.id === id);
-        if (idx === -1) return null;
-        state.transactions[idx] = {
-            ...state.transactions[idx],
+    async function updateTransaction(id, payload) {
+        const categoryId = await resolveCategoryId(payload.category);
+        const updated = await financeApi.updateTransaction(id, {
             name: payload.name.trim(),
             amount: Math.round(Number(payload.amount)),
-            category: payload.category,
+            category_id: categoryId,
             type: payload.type,
             date: payload.date,
             description: (payload.description || '').trim(),
+        });
+
+        const idx = state.transactions.findIndex((t) => String(t.id) === String(id));
+        const tx = {
+            id: updated.id,
+            name: updated.name,
+            amount: Number(updated.amount),
+            category: updated.category?.slug || payload.category,
+            type: updated.type,
+            date: updated.date,
+            description: updated.description || '',
         };
+        if (idx !== -1) {
+            state.transactions[idx] = tx;
+        }
         notify('tx');
-        return state.transactions[idx];
+        return tx;
     }
 
-    function deleteTransaction(id) {
+    async function deleteTransaction(id) {
+        await financeApi.deleteTransaction(id);
         const before = state.transactions.length;
-        state.transactions = state.transactions.filter((t) => t.id !== id);
+        state.transactions = state.transactions.filter((t) => String(t.id) !== String(id));
         if (state.transactions.length !== before) {
             notify('tx');
             return true;
@@ -99,18 +183,30 @@ export function createStore() {
         return false;
     }
 
-    function upsertBudget(category, limit) {
+    async function upsertBudget(category, limit) {
+        const categoryId = await resolveCategoryId(category);
         const cleanLimit = Math.round(Number(limit));
+        const saved = await financeApi.upsertBudget({
+            category_id: categoryId,
+            limit_amount: cleanLimit,
+            month: state.activeMonth,
+        });
+
         const existing = state.budgets.find((b) => b.category === category);
         if (existing) {
+            existing.id = saved.id;
             existing.limit = cleanLimit;
         } else {
-            state.budgets.push({ category, limit: cleanLimit });
+            state.budgets.push({ id: saved.id, category, limit: cleanLimit, month: saved.month });
         }
         notify('budget');
     }
 
-    function deleteBudget(category) {
+    async function deleteBudget(category) {
+        const existing = state.budgets.find((b) => b.category === category);
+        if (existing?.id) {
+            await financeApi.deleteBudget(existing.id);
+        }
         const before = state.budgets.length;
         state.budgets = state.budgets.filter((b) => b.category !== category);
         if (state.budgets.length !== before) {
@@ -120,28 +216,30 @@ export function createStore() {
         return false;
     }
 
-    function setSavingsTarget(target) {
-        state.savingsTarget = Math.max(0, Math.round(Number(target) || 0));
+    async function setSavingsTarget(target) {
+        const cleanTarget = Math.max(0, Math.round(Number(target) || 0));
+        await financeApi.updateSettings({ savings_target: cleanTarget });
+        state.savingsTarget = cleanTarget;
         notify('settings');
     }
 
     function appendChatMessage(msg) {
         state.chatHistory.push({
-            id: generateId('msg'),
-            timestamp: new Date().toISOString(),
+            id: msg.id || `msg-${Date.now()}`,
+            timestamp: msg.timestamp || new Date().toISOString(),
             ...msg,
         });
         notify('chat');
     }
 
-    function clearChatHistory() {
+    async function clearChatHistory() {
+        await financeApi.clearChatHistory();
         state.chatHistory = [];
         notify('chat');
     }
 
     function resetDemoData() {
-        state = createDefaultState();
-        notify('reset');
+        hydrate(state.activeMonth);
     }
 
     // --- Derived selectors (single source of truth for all views & RAG) ---
@@ -396,6 +494,7 @@ export function createStore() {
     return {
         getState,
         subscribe,
+        hydrate,
         setActiveMonth,
         addTransaction,
         updateTransaction,

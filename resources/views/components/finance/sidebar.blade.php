@@ -47,18 +47,35 @@
         </div>
     </nav>
 
-    <!-- Local demo status & profile -->
-    <div class="border-t border-line p-3 space-y-2.5">
+    <!-- User profile & settings -->
+    <div class="border-t border-line p-3 space-y-2">
+        @php
+            $user = Auth::user();
+            $initials = collect(explode(' ', $user?->name ?? 'U'))
+                ->filter()
+                ->take(2)
+                ->map(fn ($part) => strtoupper(mb_substr($part, 0, 1)))
+                ->implode('');
+        @endphp
         <div class="flex items-center gap-2.5 rounded-md bg-canvas px-3 py-2.5">
-            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-accent-soft text-xs font-bold text-accent">DP</div>
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-accent-soft text-xs font-bold text-accent">{{ $initials ?: 'U' }}</div>
             <div class="min-w-0 flex-1">
-                <p class="truncate text-xs font-semibold text-ink">Dimas Pratama</p>
-                <p class="truncate text-[11px] text-ink-muted">Local demo · IDR</p>
+                <p class="truncate text-xs font-semibold text-ink">{{ $user?->name }}</p>
+                <p class="truncate text-[11px] text-ink-muted">{{ $user?->email }}</p>
             </div>
         </div>
-        <button type="button" data-action="reset-demo" class="w-full flex items-center justify-center gap-1.5 rounded-md border border-line px-2.5 py-1.5 text-xs font-medium text-ink-muted hover:text-ink hover:bg-surface-muted transition-colors">
-            <i data-lucide="rotate-ccw" class="h-3.5 w-3.5"></i>
-            <span>Reset demo data</span>
-        </button>
+        <div class="grid grid-cols-2 gap-1.5">
+            <a href="{{ route('profile.edit') }}" class="flex items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:bg-surface-muted transition-colors">
+                <i data-lucide="settings" class="h-3.5 w-3.5"></i>
+                <span>Settings</span>
+            </a>
+            <form method="POST" action="{{ route('logout') }}">
+                @csrf
+                <button type="submit" class="w-full flex items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs font-medium text-ink-muted hover:text-negative hover:bg-negative-soft transition-colors">
+                    <i data-lucide="log-out" class="h-3.5 w-3.5"></i>
+                    <span>Logout</span>
+                </button>
+            </form>
+        </div>
     </div>
 </aside>

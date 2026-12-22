@@ -3,7 +3,7 @@ import { formatIDR, formatMonthLabel } from './format.js';
 import { createStore } from './store.js';
 import { createChartManager } from './charts.js';
 import { createUI } from './ui.js';
-import { runSimulatedRagQuery } from './rag.js';
+import { financeApi } from './api.js';
 
 export function initFinanceApp() {
     const root = document.getElementById('finance-app');
@@ -225,36 +225,47 @@ export function initFinanceApp() {
         document.getElementById('rag-send-btn').disabled = true;
         store.appendChatMessage({ role: 'user', content: query });
 
-        // Simulate realistic multi-step RAG pipeline
-        viewState.ragStatus = 'Identifying financial intent…';
+        viewState.ragStatus = 'Retrieving financial context & querying Groq AI…';
         ui.renderAssistant(viewState.ragStatus);
 
-        setTimeout(() => {
-            viewState.ragStatus = 'Retrieving relevant transactions and budgets…';
-            ui.renderAssistant(viewState.ragStatus);
+        financeApi
+            .askAssistant(query, store.getState().activeMonth)
+            .then((result) => {
+                viewState.ragStatus = null;
+                viewState.ragBusy = false;
+                document.getElementById('rag-send-btn').disabled = false;
 
-            setTimeout(() => {
-                viewState.ragStatus = 'Generating grounded response from local data…';
-                ui.renderAssistant(viewState.ragStatus);
+                const intents = result.context?.intents || [];
+                const sources = result.context?.sources || [];
 
-                setTimeout(() => {
-                    const result = runSimulatedRagQuery(query, store);
-                    viewState.ragStatus = null;
-                    viewState.ragBusy = false;
-                    document.getElementById('rag-send-btn').disabled = false;
+                store.appendChatMessage({
+                    role: 'assistant',
+                    content: result.answer,
+                    intent: intents.join(', ') || 'general',
+                    confidence: 'high',
+                    highlights: [
+                        `Period: ${result.context?.period || store.getState().activeMonth}`,
+                        `Records retrieved: ${result.context?.records_retrieved ?? 0}`,
+                    ],
+                    sources: sources.map((s) => ({ label: s, detail: 'PostgreSQL' })),
+                    evidenceRecords: [],
+                });
+            })
+            .catch((err) => {
+                viewState.ragStatus = null;
+                viewState.ragBusy = false;
+                document.getElementById('rag-send-btn').disabled = false;
 
-                    store.appendChatMessage({
-                        role: 'assistant',
-                        content: result.answer,
-                        intent: result.intent,
-                        confidence: result.confidence,
-                        highlights: result.highlights,
-                        sources: result.sources,
-                        evidenceRecords: result.evidenceRecords,
-                    });
-                }, 260);
-            }, 260);
-        }, 220);
+                store.appendChatMessage({
+                    role: 'assistant',
+                    content: err.message || 'AI Assistant is currently unavailable. Please check your Groq configuration.',
+                    intent: 'error',
+                    confidence: 'low',
+                    highlights: [],
+                    sources: [],
+                    evidenceRecords: [],
+                });
+            });
     }
 
     // --- Delegated click events ---
@@ -348,9 +359,13 @@ export function initFinanceApp() {
                 title: 'Delete transaction?',
                 message: `Remove "${tx.name}" (${formatIDR(tx.amount)}) from your ledger? This updates all charts and budgets immediately.`,
                 confirmText: 'Delete',
-                onConfirm: () => {
-                    store.deleteTransaction(id);
-                    ui.showToast('Transaction deleted.', 'info');
+                onConfirm: async () => {
+                    try {
+                        await store.deleteTransaction(id);
+                        ui.showToast('Transaction deleted.', 'info');
+                    } catch (err) {
+                        ui.showToast(err.message || 'Failed to delete transaction.');
+                    }
                 },
             });
             return;
@@ -383,9 +398,13 @@ export function initFinanceApp() {
                 title: `Delete ${label} budget?`,
                 message: 'Your transactions remain intact, but this category will no longer be tracked against a monthly limit.',
                 confirmText: 'Delete budget',
-                onConfirm: () => {
-                    store.deleteBudget(cat);
-                    ui.showToast(`${label} budget removed.`, 'info');
+                onConfirm: async () => {
+                    try {
+                        await store.deleteBudget(cat);
+                        ui.showToast(`${label} budget removed.`, 'info');
+                    } catch (err) {
+                        ui.showToast(err.message || 'Failed to remove budget.');
+                    }
                 },
             });
             return;
@@ -513,15 +532,19 @@ export function initFinanceApp() {
             title: 'Delete transaction?',
             message: `Remove "${tx.name}" (${formatIDR(tx.amount)}) from your ledger?`,
             confirmText: 'Delete',
-            onConfirm: () => {
-                store.deleteTransaction(id);
-                ui.showToast('Transaction deleted.', 'info');
+            onConfirm: async () => {
+                try {
+                    await store.deleteTransaction(id);
+                    ui.showToast('Transaction deleted.', 'info');
+                } catch (err) {
+                    ui.showToast(err.message || 'Failed to delete transaction.');
+                }
             },
         });
     });
 
     // Transaction form submit
-    document.getElementById('tx-form').addEventListener('submit', (e) => {
+    document.getElementById('tx-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         clearTxErrors();
 
@@ -560,19 +583,28 @@ export function initFinanceApp() {
         }
         if (!valid) return;
 
+        const submitBtn = document.getElementById('tx-submit-btn');
+        if (submitBtn) submitBtn.disabled = true;
+
         const payload = { type, amount, name, category, date, description };
-        if (id) {
-            store.updateTransaction(id, payload);
-            ui.showToast('Transaction updated.');
-        } else {
-            store.addTransaction(payload);
-            const txMonth = date.slice(0, 7);
-            if (txMonth !== store.getState().activeMonth) {
-                store.setActiveMonth(txMonth);
+        try {
+            if (id) {
+                await store.updateTransaction(id, payload);
+                ui.showToast('Transaction updated.');
+            } else {
+                await store.addTransaction(payload);
+                const txMonth = date.slice(0, 7);
+                if (txMonth !== store.getState().activeMonth) {
+                    store.setActiveMonth(txMonth);
+                }
+                ui.showToast('Transaction added to ledger.');
             }
-            ui.showToast('Transaction added to ledger.');
+            closeModal('tx-modal');
+        } catch (err) {
+            ui.showToast(err.message || 'Failed to save transaction.');
+        } finally {
+            if (submitBtn) submitBtn.disabled = false;
         }
-        closeModal('tx-modal');
     });
 
     // Update current spent preview when changing category in Budget modal
@@ -585,7 +617,7 @@ export function initFinanceApp() {
     });
 
     // Budget form submit
-    document.getElementById('budget-form').addEventListener('submit', (e) => {
+    document.getElementById('budget-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         clearBudgetErrors();
 
@@ -606,13 +638,17 @@ export function initFinanceApp() {
             return;
         }
 
-        store.upsertBudget(category, limit);
-        closeModal('budget-modal');
-        ui.showToast(editCat ? 'Budget limit updated.' : 'New budget created.');
+        try {
+            await store.upsertBudget(category, limit);
+            closeModal('budget-modal');
+            ui.showToast(editCat ? 'Budget limit updated.' : 'New budget created.');
+        } catch (err) {
+            ui.showToast(err.message || 'Failed to save budget.');
+        }
     });
 
     // Savings target form submit
-    document.getElementById('savings-form').addEventListener('submit', (e) => {
+    document.getElementById('savings-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         const val = Number(document.getElementById('savings-target-input').value);
         if (!Number.isFinite(val) || val < 0) {
@@ -621,9 +657,13 @@ export function initFinanceApp() {
             err.classList.remove('hidden');
             return;
         }
-        store.setSavingsTarget(val);
-        closeModal('savings-modal');
-        ui.showToast('Savings target updated.');
+        try {
+            await store.setSavingsTarget(val);
+            closeModal('savings-modal');
+            ui.showToast('Savings target updated.');
+        } catch (err) {
+            ui.showToast(err.message || 'Failed to update savings target.');
+        }
     });
 
     // RAG chat composer
@@ -648,9 +688,13 @@ export function initFinanceApp() {
             title: 'Clear conversation?',
             message: 'Remove all simulated RAG messages and source snapshots from your browser storage?',
             confirmText: 'Clear chat',
-            onConfirm: () => {
-                store.clearChatHistory();
-                ui.showToast('Conversation cleared.', 'info');
+            onConfirm: async () => {
+                try {
+                    await store.clearChatHistory();
+                    ui.showToast('Conversation cleared.', 'info');
+                } catch (err) {
+                    ui.showToast(err.message || 'Failed to clear conversation.');
+                }
             },
         });
     });
@@ -680,6 +724,9 @@ export function initFinanceApp() {
         }
     });
 
-    // First render
+    // First render & hydrate from PostgreSQL
     render();
+    store.hydrate().catch((err) => {
+        console.error('Failed to hydrate finance store:', err);
+    });
 }

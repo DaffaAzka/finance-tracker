@@ -35,4 +35,10 @@ return [
         ],
     ],
 
+    'groq' => [
+        'url' => env('GROQ_URL', 'https://api.groq.com/openai/v1/chat/completions'),
+        'key' => env('GROQ_SECRET_KEY'),
+        'model' => env('GROQ_MODEL', 'openai/gpt-oss-120b'),
+    ],
+
 ];
